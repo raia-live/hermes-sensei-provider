@@ -1,0 +1,185 @@
+name: Install test
+
+# Installs Hermes Agent on a clean machine, validates this plugin the way the
+# Hermes plugin catalog does, installs it from this public repository at the
+# tagged commit, and sends one chat through it to a stand-in for Sensei that
+# records what arrived. No real key is used and nothing is sent to Sensei.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        hermes: [v0.23.5, main]
+    env:
+      HERMES_HOME: ${{ runner.temp }}/hermes-home
+      PLUGIN_REPO: https://github.com/${{ github.repository }}
+      PLUGIN_TAG: v0.1.0
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install Hermes Agent (${{ matrix.hermes }})
+        run: |
+          set -euo pipefail
+          # A full clone with tags: Hermes works its own version out from them.
+          git clone --quiet https://github.com/NousResearch/hermes-agent "$RUNNER_TEMP/hermes"
+          git -C "$RUNNER_TEMP/hermes" checkout --quiet "${{ matrix.hermes }}"
+          uv venv --quiet --python 3.14 "$RUNNER_TEMP/venv"
+          uv pip install --quiet --python "$RUNNER_TEMP/venv/bin/python" -e "$RUNNER_TEMP/hermes"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          mkdir -p "$HERMES_HOME"
+
+      - name: Hermes version
+        run: hermes --version
+
+      - name: Clone this plugin at the tagged commit, from the public address
+        run: |
+          set -euo pipefail
+          git clone --quiet "$PLUGIN_REPO" "$RUNNER_TEMP/plugin"
+          sha="$(git -C "$RUNNER_TEMP/plugin" rev-parse "$PLUGIN_TAG^{commit}")"
+          git -C "$RUNNER_TEMP/plugin" checkout --quiet "$sha"
+          echo "PLUGIN_SHA=$sha" >> "$GITHUB_ENV"
+          echo "pinned commit: $sha"
+          ls -la "$RUNNER_TEMP/plugin"
+
+      - name: Validate as the catalog does
+        run: hermes plugins validate --install-deps "$RUNNER_TEMP/plugin" < /dev/null
+
+      - name: Install from the public repository at that commit
+        run: |
+          set -euo pipefail
+          hermes plugins install "$PLUGIN_REPO" --ref "$PLUGIN_SHA" --yes-deps --enable < /dev/null
+          hermes plugins list --enabled < /dev/null | tee "$RUNNER_TEMP/enabled.txt"
+          grep -qi "sensei" "$RUNNER_TEMP/enabled.txt"
+
+      - name: Make Sensei the model
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" - <<'EOF'
+          import os, pathlib
+          from ruamel.yaml import YAML
+          path = pathlib.Path(os.environ["HERMES_HOME"]) / "config.yaml"
+          yaml = YAML()
+          config = (yaml.load(path.read_text()) if path.exists() else None) or {}
+          config["model"] = {"default": "Sensei", "provider": "sensei"}
+          with path.open("w") as f:
+              yaml.dump(config, f)
+          print(path.read_text())
+          EOF
+
+      - name: Start a stand-in for Sensei that records what arrives
+        run: |
+          cat > "$RUNNER_TEMP/standin.py" <<'EOF'
+          import json, sys
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+
+          OUT = sys.argv[1]
+
+          def chunk(delta, finish=None, usage=None):
+              body = {"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "Sensei",
+                      "choices": [] if usage else [{"index": 0, "delta": delta, "finish_reason": finish}]}
+              if usage:
+                  body["usage"] = usage
+              return ("data: " + json.dumps(body) + "\n\n").encode()
+
+          class Handler(BaseHTTPRequestHandler):
+              def log_message(self, *a):
+                  pass
+
+              def _record(self, body=None):
+                  with open(OUT, "a") as f:
+                      f.write(json.dumps({"method": self.command, "path": self.path,
+                                          "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body}) + "\n")
+
+              def _json(self, status, obj):
+                  data = json.dumps(obj).encode()
+                  self.send_response(status)
+                  self.send_header("content-type", "application/json")
+                  self.send_header("content-length", str(len(data)))
+                  self.end_headers()
+                  self.wfile.write(data)
+
+              def do_GET(self):
+                  self._record()
+                  if self.path.rstrip("/") == "/v1/models":
+                      self._json(200, {"object": "list", "data": [{"id": "Sensei", "object": "model", "context_length": 200000}]})
+                  else:
+                      self._json(404, {"error": {"message": "not found"}})
+
+              def do_POST(self):
+                  raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+                  try:
+                      body = json.loads(raw)
+                  except Exception:
+                      body = None
+                  self._record(body)
+                  if not self.path.endswith("/chat/completions"):
+                      return self._json(404, {"error": {"message": "not found"}})
+                  usage = {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
+                  if (body or {}).get("stream"):
+                      self.send_response(200)
+                      self.send_header("content-type", "text/event-stream")
+                      self.end_headers()
+                      self.wfile.write(chunk({"role": "assistant", "content": "ok"}))
+                      self.wfile.write(chunk({}, finish="stop"))
+                      self.wfile.write(chunk({}, usage=usage))
+                      self.wfile.write(b"data: [DONE]\n\n")
+                  else:
+                      self._json(200, {"id": "c1", "object": "chat.completion", "created": 0, "model": "Sensei", "usage": usage,
+                                       "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]})
+
+          HTTPServer(("127.0.0.1", 8899), Handler).serve_forever()
+          EOF
+          nohup "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/standin.py" "$RUNNER_TEMP/arrived.jsonl" > "$RUNNER_TEMP/standin.log" 2>&1 &
+          sleep 2
+          curl -fsS http://127.0.0.1:8899/v1/models
+
+      - name: One chat through the plugin
+        env:
+          SENSELAB_API_KEY: not-a-real-key
+          SENSEI_BASE_URL: http://127.0.0.1:8899/v1
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          timeout 240 hermes chat --oneshot -Q -q "Reply with the word ok." < /dev/null | tee "$RUNNER_TEMP/answer.txt"
+
+      - name: What arrived is what the README says is sent
+        if: always()
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" - <<'EOF'
+          import json, os, pathlib
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "arrived.jsonl"
+          rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+          for r in rows:
+              shown = {k: v for k, v in r["headers"].items() if k.startswith(("x-senselab", "user-agent", "authorization"))}
+              print(r["method"], r["path"], shown, "model=" + str((r["body"] or {}).get("model")))
+          chats = [r for r in rows if r["method"] == "POST" and r["path"].endswith("/chat/completions")]
+          assert chats, "no chat request reached the stand-in"
+          for r in chats:
+              h = r["headers"]
+              assert h.get("user-agent", "").startswith("HermesAgent"), h.get("user-agent")
+              assert h.get("x-senselab-client") == "hermes", h.get("x-senselab-client")
+              assert h.get("x-senselab-session-id"), "no conversation key"
+              assert h.get("authorization") == "Bearer not-a-real-key", "the key did not arrive as a bearer token"
+              # A one-shot run: Hermes says neither that a person is there nor that nobody is.
+              assert h.get("x-senselab-attended") in (None, "no"), h.get("x-senselab-attended")
+              assert r["body"]["model"] == "Sensei", r["body"]["model"]
+          print(f"{len(chats)} chat request(s), all as documented")
+          EOF
+
+      - name: Hermes logs, if something failed
+        if: failure()
+        run: |
+          tail -n 60 "$HERMES_HOME"/logs/*.log 2>/dev/null || true
+          cat "$RUNNER_TEMP/standin.log" 2>/dev/null || true
