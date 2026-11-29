@@ -26,6 +26,8 @@ jobs:
       PLUGIN_TAG: v0.1.0
       GIT_TERMINAL_PROMPT: "0"
     steps:
+      - uses: actions/checkout@v4
+
       - name: Install uv
         uses: astral-sh/setup-uv@v6
 
@@ -57,6 +59,15 @@ jobs:
 
       - name: Validate as the catalog does
         run: hermes plugins validate --install-deps "$RUNNER_TEMP/plugin" < /dev/null
+
+      - name: The catalog entry passes Hermes' own structural check
+        run: |
+          set -euo pipefail
+          # The file this repository proposes for Hermes' plugin catalog, checked in Hermes' own
+          # catalog directory by the script its CI runs, and pinned to the tagged commit.
+          grep -q "^sha: $PLUGIN_SHA$" "$GITHUB_WORKSPACE/catalog/sensei.yaml"
+          cp "$GITHUB_WORKSPACE/catalog/sensei.yaml" "$RUNNER_TEMP/hermes/plugin-catalog/sensei.yaml"
+          (cd "$RUNNER_TEMP/hermes" && python scripts/validate_plugin_catalog.py plugin-catalog/) | tail -n 5
 
       - name: Install from the public repository at that commit
         run: |
