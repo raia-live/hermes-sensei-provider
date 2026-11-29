@@ -1,0 +1,10 @@
+name: sensei
+kind: model-provider
+version: 0.1.0
+description: Sensei by SenseLab as a model provider for Hermes Agent
+author: SenseLab
+homepage: https://sense-lab.ai
+license: Apache-2.0
+requires_hermes: ">=0.23.5"
+requires_env:
+  - SENSELAB_API_KEY
