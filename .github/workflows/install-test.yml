@@ -35,9 +35,9 @@ jobs:
           # A full clone with tags: Hermes works its own version out from them.
           git clone --quiet https://github.com/NousResearch/hermes-agent "$RUNNER_TEMP/hermes"
           git -C "$RUNNER_TEMP/hermes" checkout --quiet "${{ matrix.hermes }}"
-          uv venv --quiet --python 3.14 "$RUNNER_TEMP/venv"
-          uv pip install --quiet --python "$RUNNER_TEMP/venv/bin/python" -e "$RUNNER_TEMP/hermes"
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          # From Hermes' own lock file, which carries the dependency overrides a plain install lacks.
+          (cd "$RUNNER_TEMP/hermes" && uv sync --quiet --frozen --python 3.14)
+          echo "$RUNNER_TEMP/hermes/.venv/bin" >> "$GITHUB_PATH"
           # A home of its own for this run.
           mkdir -p "$RUNNER_TEMP/hermes-home"
           echo "HERMES_HOME=$RUNNER_TEMP/hermes-home" >> "$GITHUB_ENV"
@@ -67,7 +67,7 @@ jobs:
 
       - name: Make Sensei the model
         run: |
-          "$RUNNER_TEMP/venv/bin/python" - <<'EOF'
+          "$RUNNER_TEMP/hermes/.venv/bin/python" - <<'EOF'
           import os, pathlib
           from ruamel.yaml import YAML
           path = pathlib.Path(os.environ["HERMES_HOME"]) / "config.yaml"
@@ -142,7 +142,7 @@ jobs:
 
           HTTPServer(("127.0.0.1", 8899), Handler).serve_forever()
           EOF
-          nohup "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/standin.py" "$RUNNER_TEMP/arrived.jsonl" > "$RUNNER_TEMP/standin.log" 2>&1 &
+          nohup "$RUNNER_TEMP/hermes/.venv/bin/python" "$RUNNER_TEMP/standin.py" "$RUNNER_TEMP/arrived.jsonl" > "$RUNNER_TEMP/standin.log" 2>&1 &
           sleep 2
           curl -fsS http://127.0.0.1:8899/v1/models
 
@@ -158,7 +158,7 @@ jobs:
       - name: What arrived is what the README says is sent
         if: always()
         run: |
-          "$RUNNER_TEMP/venv/bin/python" - <<'EOF'
+          "$RUNNER_TEMP/hermes/.venv/bin/python" - <<'EOF'
           import json, os, pathlib
           path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "arrived.jsonl"
           rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
